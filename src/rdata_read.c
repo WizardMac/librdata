@@ -4,6 +4,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <stdio.h>
@@ -37,6 +38,7 @@
 
 #define STREAM_BUFFER_SIZE   65536
 #define MAX_ARRAY_DIMENSIONS     3
+#define MAX_DEPTH            15000
 
 /* ICONV_CONST defined by autotools during configure according
  * to the current platform. Some people copy-paste the source code, so
@@ -79,6 +81,7 @@ typedef struct rdata_ctx_s {
     void                        *strm_buffer;
     rdata_io_t               *io;
     size_t                       bytes_read;
+    int                          depth;
     
     rdata_atom_table_t          *atom_table;
     unsigned int                 column_class;
@@ -138,6 +141,21 @@ static iconv_t string_converter(unsigned int gp, rdata_ctx_t *ctx) {
     }
 
     return ctx->converter;
+}
+
+/* Kept out of the recursive functions, where the buffer would add 1 KiB of
+ * stack per nesting level */
+static void report_error(rdata_ctx_t *ctx, const char *format, ...) {
+    char error_buf[1024];
+    va_list args;
+
+    if (!ctx->error_handler)
+        return;
+
+    va_start(args, format);
+    vsnprintf(error_buf, sizeof(error_buf), format, args);
+    va_end(args);
+    ctx->error_handler(error_buf, ctx->user_ctx);
 }
 
 static void *rdata_malloc(size_t len) {
@@ -1014,8 +1032,13 @@ static rdata_error_t read_sexptype_header(rdata_sexptype_info_t *header_info, rd
         if (tag == 1) {
             rdata_sexptype_info_t key_info;
             
+            if (++ctx->depth > MAX_DEPTH) {
+                retval = RDATA_ERROR_PARSE;
+                goto cleanup;
+            }
             if ((retval = read_sexptype_header(&key_info, ctx)) != RDATA_OK)
                 goto cleanup;
+            ctx->depth--;
             
             if (key_info.header.type != RDATA_SEXPTYPE_CHARACTER_STRING) {
                 retval = RDATA_ERROR_PARSE;
@@ -1062,6 +1085,10 @@ static int handle_class_name(const char *buf, int i, void *ctx) {
 
 static int handle_vector_attribute(char *key, rdata_sexptype_info_t val_info, rdata_ctx_t *ctx) {
     rdata_error_t retval = RDATA_OK;
+
+    if (++ctx->depth > MAX_DEPTH)
+        return RDATA_ERROR_PARSE;
+
     if (strcmp(key, "levels") == 0) {
         retval = read_string_vector(val_info.header.attributes, ctx->value_label_handler, ctx->user_ctx, ctx);
     } else if (strcmp(key, "class") == 0) {
@@ -1099,6 +1126,8 @@ static int handle_vector_attribute(char *key, rdata_sexptype_info_t val_info, rd
         retval = recursive_discard(val_info.header, ctx);
     }
 cleanup:
+    ctx->depth--;
+
     return retval;
 }
 
@@ -1272,12 +1301,7 @@ static rdata_error_t read_wrap_vector(const char *name,
         if ((retval = read_value_vector_data(sexptype_info.header, &vals, &length, &type, ctx)) != RDATA_OK)
             goto cleanup;
     } else {
-        if (ctx->error_handler) {
-            char error_buf[1024];
-            snprintf(error_buf, sizeof(error_buf), "Unsupported wrapped ALTREP type: %d\n",
-                    sexptype_info.header.type);
-            ctx->error_handler(error_buf, ctx->user_ctx);
-        }
+        report_error(ctx, "Unsupported wrapped ALTREP type: %d\n", sexptype_info.header.type);
         retval = RDATA_ERROR_UNSUPPORTED_STORAGE_CLASS;
         goto cleanup;
     }
@@ -1507,6 +1531,10 @@ static rdata_error_t read_altrep_vector_cb(const char *name,
     rdata_sexptype_info_t sexptype_info;
     char *class = NULL;
     char *class_owned = NULL;
+
+    if (++ctx->depth > MAX_DEPTH)
+        return RDATA_ERROR_PARSE;
+
     /* pairlist */
     if ((retval = read_sexptype_header(&sexptype_info, ctx)) != RDATA_OK)
         goto cleanup;
@@ -1563,14 +1591,12 @@ static rdata_error_t read_altrep_vector_cb(const char *name,
         if ((retval = read_deferred_string(name, ctx)) != RDATA_OK)
             goto cleanup;
     } else {
-        if (ctx->error_handler) {
-            char error_buf[1024];
-            snprintf(error_buf, sizeof(error_buf), "Unrecognized ALTREP class: %s\n", class);
-            ctx->error_handler(error_buf, ctx->user_ctx);
-        }
+        report_error(ctx, "Unrecognized ALTREP class: %s\n", class);
         retval = RDATA_ERROR_UNSUPPORTED_STORAGE_CLASS;
     }
 cleanup:
+    ctx->depth--;
+
     if (class_owned)
         free(class_owned);
 
@@ -1587,6 +1613,9 @@ static rdata_error_t read_generic_list(int attributes, rdata_ctx_t *ctx) {
     int i;
     rdata_sexptype_info_t sexptype_info;
     
+    if (++ctx->depth > MAX_DEPTH)
+        return RDATA_ERROR_PARSE;
+
     if ((retval = read_length(&length, ctx)) != RDATA_OK)
         goto cleanup;
     
@@ -1634,6 +1663,7 @@ static rdata_error_t read_generic_list(int attributes, rdata_ctx_t *ctx) {
     }
     
 cleanup:
+    ctx->depth--;
 
     if (ctx->is_dimnames)
         ctx->is_dimnames = false;
@@ -1884,11 +1914,7 @@ static rdata_error_t discard_vector(rdata_sexptype_header_t sexptype_header, siz
             return RDATA_ERROR_SEEK;
         }
     } else if (length < 0) {
-        if (ctx->error_handler) {
-            char error_buf[1024];
-            snprintf(error_buf, sizeof(error_buf), "Vector with negative length: %d\n", length);
-            ctx->error_handler(error_buf, ctx->user_ctx);
-        }
+        report_error(ctx, "Vector with negative length: %d\n", length);
         return RDATA_ERROR_PARSE;
     }
     
@@ -1987,6 +2013,7 @@ static rdata_error_t discard_bytecode_lang(int32_t type, rdata_ctx_t *ctx) {
     rdata_sexptype_info_t info;
     int32_t pos, next_type;
 
+next:
     switch (type) {
         case RDATA_PSEUDO_SXP_BYTE_CODE_REP_REF:
             return read_int32(&pos, ctx);
@@ -2014,16 +2041,17 @@ static rdata_error_t discard_bytecode_lang(int32_t type, rdata_ctx_t *ctx) {
             if ((error = recursive_discard(info.header, ctx)) != RDATA_OK)
                 return error;
             /* car */
+            if (++ctx->depth > MAX_DEPTH)
+                return RDATA_ERROR_PARSE;
             if ((error = read_int32(&next_type, ctx)) != RDATA_OK)
                 return error;
             if ((error = discard_bytecode_lang(next_type, ctx)) != RDATA_OK)
                 return error;
+            ctx->depth--;
             /* cdr */
-            if ((error = read_int32(&next_type, ctx)) != RDATA_OK)
+            if ((error = read_int32(&type, ctx)) != RDATA_OK)
                 return error;
-            if ((error = discard_bytecode_lang(next_type, ctx)) != RDATA_OK)
-                return error;
-            return RDATA_OK;
+            goto next;
         default:
             /* padding integer followed by an ordinary item */
             if ((error = read_sexptype_header(&info, ctx)) != RDATA_OK)
@@ -2037,6 +2065,9 @@ static rdata_error_t discard_bytecode1(rdata_ctx_t *ctx) {
     rdata_error_t error = RDATA_OK;
     rdata_sexptype_info_t info;
     int32_t count, type, i;
+
+    if (++ctx->depth > MAX_DEPTH)
+        return RDATA_ERROR_PARSE;
 
     /* code */
     if ((error = read_sexptype_header(&info, ctx)) != RDATA_OK)
@@ -2074,6 +2105,8 @@ static rdata_error_t discard_bytecode1(rdata_ctx_t *ctx) {
             return error;
     }
 
+    ctx->depth--;
+
     return RDATA_OK;
 }
 
@@ -2095,6 +2128,9 @@ static rdata_error_t recursive_discard(rdata_sexptype_header_t sexptype_header, 
 
     rdata_error_t error = 0;
     int i;
+
+    if (++ctx->depth > MAX_DEPTH)
+        return RDATA_ERROR_PARSE;
 
     switch (sexptype_header.type) {
         case RDATA_SEXPTYPE_SYMBOL:
@@ -2286,15 +2322,12 @@ static rdata_error_t recursive_discard(rdata_sexptype_header_t sexptype_header, 
             }
             break;
         default:
-            if (ctx->error_handler) {
-                char error_buf[1024];
-                snprintf(error_buf, sizeof(error_buf), "Unhandled S-Expression: %d", sexptype_header.type);
-                ctx->error_handler(error_buf, ctx->user_ctx);
-            }
+            report_error(ctx, "Unhandled S-Expression: %d", sexptype_header.type);
             return RDATA_ERROR_UNSUPPORTED_S_EXPRESSION;
     }
 cleanup:
-    
+    ctx->depth--;
+
     return error;
 }
 
