@@ -77,6 +77,9 @@ typedef struct rdata_ctx_s {
     lzma_stream                 *lzma_strm;
 #endif
     void                        *strm_buffer;
+    char                         read_buffer[STREAM_BUFFER_SIZE];
+    size_t                       read_buffer_pos;
+    size_t                       read_buffer_len;
     rdata_io_t               *io;
     size_t                       bytes_read;
     
@@ -263,8 +266,6 @@ static ssize_t read_st_compression(rdata_ctx_t *ctx, void *buffer, size_t len) {
                 result = compression_stream_process(ctx->compression_strm, COMPRESSION_STREAM_FINALIZE);
                 if (result == COMPRESSION_STATUS_END || result == COMPRESSION_STATUS_OK) {
                     bytes_written += start_size - ctx->compression_strm->dst_size;
-                } else {
-                    error = -1;
                 }
                 ctx->compression_ended = true;
                 break;
@@ -376,11 +377,6 @@ static ssize_t read_st_lzma(rdata_ctx_t *ctx, void *buffer, size_t len) {
 }
 #endif /* HAVE_LZMA */
 
-/* Upper bound on a single request to a decompressor or read handler. zlib
- * and bzip2 count output space in unsigned ints, and some platforms' read(2)
- * reject sizes above INT_MAX, so larger reads are split up by read_st. */
-#define READ_ST_MAX_CHUNK (1 << 30)
-
 static ssize_t read_st_chunk(rdata_ctx_t *ctx, void *buffer, size_t len) {
     ssize_t bytes_read = 0;
 
@@ -419,17 +415,23 @@ static ssize_t read_st(rdata_ctx_t *ctx, void *buffer, size_t len) {
     size_t total = 0;
 
     while (total < len) {
-        size_t chunk = len - total;
-        if (chunk > READ_ST_MAX_CHUNK)
-            chunk = READ_ST_MAX_CHUNK;
+        if (ctx->read_buffer_pos == ctx->read_buffer_len) {
+            /* Most reads are a few bytes, so read ahead */
+            ssize_t bytes_read = read_st_chunk(ctx, ctx->read_buffer, STREAM_BUFFER_SIZE);
+            if (bytes_read < 0)
+                return bytes_read;
+            if (bytes_read == 0)
+                break;
+            ctx->read_buffer_pos = 0;
+            ctx->read_buffer_len = bytes_read;
+        }
 
-        ssize_t bytes_read = read_st_chunk(ctx, (char *)buffer + total, chunk);
-        if (bytes_read < 0)
-            return bytes_read;
-
-        total += bytes_read;
-        if ((size_t)bytes_read < chunk)
-            break;
+        size_t chunk = ctx->read_buffer_len - ctx->read_buffer_pos;
+        if (chunk > len - total)
+            chunk = len - total;
+        memcpy((char *)buffer + total, ctx->read_buffer + ctx->read_buffer_pos, chunk);
+        ctx->read_buffer_pos += chunk;
+        total += chunk;
     }
 
     return total;
@@ -463,7 +465,14 @@ static int lseek_st(rdata_ctx_t *ctx, size_t len) {
         return retval;
     }
 
-    return ctx->io->seek(len, SEEK_CUR, ctx->io->io_ctx);
+    size_t available = ctx->read_buffer_len - ctx->read_buffer_pos;
+    if (len <= available) {
+        ctx->read_buffer_pos += len;
+        return 0;
+    }
+    ctx->read_buffer_pos = ctx->read_buffer_len = 0;
+
+    return ctx->io->seek(len - available, SEEK_CUR, ctx->io->io_ctx);
 }
 
 static rdata_error_t init_bz_stream(rdata_ctx_t *ctx) {
@@ -618,6 +627,8 @@ static rdata_error_t reset_stream(rdata_ctx_t *ctx) {
         ctx->lzma_strm = NULL;
     }
 #endif
+
+    ctx->read_buffer_pos = ctx->read_buffer_len = 0;
 
     if (ctx->io->seek(0, SEEK_SET, ctx->io->io_ctx) == -1) {
         return RDATA_ERROR_SEEK;
@@ -839,7 +850,7 @@ rdata_error_t rdata_parse(rdata_parser_t *parser, const char *filename, void *us
     
     char test;
     
-    if (read_st(ctx, &test, 1) == 1) {
+    if (ctx->read_buffer_pos < ctx->read_buffer_len || read_st_chunk(ctx, &test, 1) == 1) {
         retval = RDATA_ERROR_PARSE;
         goto cleanup;
     }
