@@ -106,6 +106,7 @@ static rdata_error_t read_value_vector_cb(rdata_sexptype_header_t header, const 
         rdata_column_handler column_handler, void *user_ctx, rdata_ctx_t *ctx);
 static rdata_error_t read_value_vector_data(rdata_sexptype_header_t header, void **out_vals,
         int32_t *out_length, rdata_type_t *out_type, rdata_ctx_t *ctx);
+static rdata_error_t apply_column_class(void **vals, int32_t length, rdata_type_t *type, rdata_ctx_t *ctx);
 static rdata_error_t read_character_string(char **key, unsigned int gp, rdata_ctx_t *ctx);
 static rdata_error_t read_generic_list(int attributes, rdata_ctx_t *ctx);
 static rdata_error_t read_altrep_vector(const char *name, rdata_ctx_t *ctx);
@@ -1300,10 +1301,8 @@ static rdata_error_t read_wrap_vector(const char *name,
     }
 
     if (!is_string) {
-        if (ctx->column_class == RDATA_CLASS_POSIXCT)
-            type = RDATA_TYPE_TIMESTAMP;
-        if (ctx->column_class == RDATA_CLASS_DATE)
-            type = RDATA_TYPE_DATE;
+        if ((retval = apply_column_class(&vals, length, &type, ctx)) != RDATA_OK)
+            goto cleanup;
 
         if (column_handler) {
             if (column_handler(name, type, vals, length, user_ctx)) {
@@ -1758,6 +1757,47 @@ static rdata_error_t read_string_vector(int attributes, rdata_text_value_handler
     return read_string_vector_n(attributes, length, text_value_handler, callback_ctx, ctx);
 }
 
+/* Turns the values of a Date or POSIXct vector into the doubles that
+ * RDATA_TYPE_DATE and RDATA_TYPE_TIMESTAMP stand for. R may store such vectors
+ * as integers, e.g. as.Date(19783L), seq(time, by="hour"), or the dates that
+ * data.table::fread() returns. */
+static rdata_error_t apply_column_class(void **vals, int32_t length, rdata_type_t *type, rdata_ctx_t *ctx) {
+    rdata_type_t class_type;
+
+    if (ctx->column_class == RDATA_CLASS_POSIXCT) {
+        class_type = RDATA_TYPE_TIMESTAMP;
+    } else if (ctx->column_class == RDATA_CLASS_DATE) {
+        class_type = RDATA_TYPE_DATE;
+    } else {
+        return RDATA_OK;
+    }
+
+    if (*vals && (*type == RDATA_TYPE_INT32 || *type == RDATA_TYPE_LOGICAL)) {
+        const uint64_t na_real = 0x7FF00000000007A2; /* bits of R's NA_real_ */
+        const int32_t *i_vals = *vals;
+        double *d_vals = rdata_malloc(length * sizeof(double));
+        int i;
+
+        if (d_vals == NULL)
+            return RDATA_ERROR_MALLOC;
+
+        for (i=0; i<length; i++) {
+            if (i_vals[i] == INT32_MIN) {
+                memcpy(&d_vals[i], &na_real, sizeof(double));
+            } else {
+                d_vals[i] = i_vals[i];
+            }
+        }
+
+        free(*vals);
+        *vals = d_vals;
+    }
+
+    *type = class_type;
+
+    return RDATA_OK;
+}
+
 /* Reads the body and attributes of a numeric/logical vector. On success the
  * caller owns *out_vals (which may be NULL for an empty vector). */
 static rdata_error_t read_value_vector_data(rdata_sexptype_header_t header, void **out_vals,
@@ -1827,10 +1867,8 @@ static rdata_error_t read_value_vector_data(rdata_sexptype_header_t header, void
         if ((retval = read_attributes(&handle_vector_attribute, ctx)) != RDATA_OK)
             goto cleanup;
     }
-    if (ctx->column_class == RDATA_CLASS_POSIXCT)
-        output_data_type = RDATA_TYPE_TIMESTAMP;
-    if (ctx->column_class == RDATA_CLASS_DATE)
-        output_data_type = RDATA_TYPE_DATE;
+    if ((retval = apply_column_class(&vals, length, &output_data_type, ctx)) != RDATA_OK)
+        goto cleanup;
 
 cleanup:
     if (retval == RDATA_OK) {

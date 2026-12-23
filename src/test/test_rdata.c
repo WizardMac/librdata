@@ -361,6 +361,82 @@ static int read_workspace(rt_buffer_t *buffer, test_rdata_ctx_t *ctx) {
     return ctx->failures;
 }
 
+/* saveRDS(as.Date(c(19783L, NA)), version=2, compress=FALSE) */
+static const unsigned char integer_dates[] = {
+    0x58, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x03, 0x03, 0x00, 0x02,
+    0x03, 0x00, 0x00, 0x00, 0x03, 0x0d, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+    0x4d, 0x47, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x04, 0x00, 0x09, 0x00, 0x00, 0x00, 0x05, 0x63, 0x6c,
+    0x61, 0x73, 0x73, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x04, 0x00, 0x09, 0x00, 0x00, 0x00, 0x04, 0x44, 0x61, 0x74, 0x65, 0x00,
+    0x00, 0x00, 0xfe
+};
+
+/* saveRDS(structure(c(1709294400L, NA), class=c("POSIXct", "POSIXt")), version=2, compress=FALSE) */
+static const unsigned char integer_timestamps[] = {
+    0x58, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x03, 0x03, 0x00, 0x02,
+    0x03, 0x00, 0x00, 0x00, 0x03, 0x0d, 0x00, 0x00, 0x00, 0x02, 0x65, 0xe1,
+    0xc3, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x04, 0x00, 0x09, 0x00, 0x00, 0x00, 0x05, 0x63, 0x6c,
+    0x61, 0x73, 0x73, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x02, 0x00,
+    0x04, 0x00, 0x09, 0x00, 0x00, 0x00, 0x07, 0x50, 0x4f, 0x53, 0x49, 0x58,
+    0x63, 0x74, 0x00, 0x04, 0x00, 0x09, 0x00, 0x00, 0x00, 0x06, 0x50, 0x4f,
+    0x53, 0x49, 0x58, 0x74, 0x00, 0x00, 0x00, 0xfe
+};
+
+typedef struct test_vector_ctx_s {
+    rdata_type_t type;
+    double       value;
+    int          columns;
+    int          failures;
+} test_vector_ctx_t;
+
+static int handle_vector(const char *name, rdata_type_t type,
+                         void *data, long count, void *ctx) {
+    test_vector_ctx_t *test_ctx = (test_vector_ctx_t *)ctx;
+    double *dp = data;
+
+    test_ctx->columns++;
+    if (type != test_ctx->type || count != 2) {
+        FAIL(test_ctx, "Unexpected type or length of a vector stored as integers: %d, %ld", type, count);
+        return 0;
+    }
+    if (dp[0] != test_ctx->value)
+        FAIL(test_ctx, "Unexpected value of a vector stored as integers: %lf", dp[0]);
+    if (!isnan(dp[1]))
+        FAIL(test_ctx, "Missing value of a vector stored as integers was read as %lf", dp[1]);
+    return 0;
+}
+
+/* Dates and timestamps are doubles, also when R has stored them as integers */
+static int read_integer_vector(const unsigned char *bytes, size_t len, rdata_type_t type, double value) {
+    test_vector_ctx_t ctx = { .type = type, .value = value };
+    rt_buffer_t *buffer = buffer_init();
+    rt_buffer_ctx_t *buffer_ctx = buffer_ctx_init(buffer);
+
+    write_data(bytes, len, buffer);
+
+    rdata_parser_t *parser = rdata_parser_init();
+    rdata_set_open_handler(parser, rt_open_handler);
+    rdata_set_close_handler(parser, rt_close_handler);
+    rdata_set_seek_handler(parser, rt_seek_handler);
+    rdata_set_read_handler(parser, rt_read_handler);
+    rdata_set_update_handler(parser, rt_update_handler);
+    rdata_set_io_ctx(parser, buffer_ctx);
+    rdata_set_column_handler(parser, &handle_vector);
+    rdata_set_error_handler(parser, &handle_error);
+
+    ctx.failures += check(rdata_parse(parser, "example.rds", &ctx), "parse vector stored as integers");
+    if (ctx.columns != 1)
+        FAIL(&ctx, "Expected 1 vector, read %d", ctx.columns);
+
+    rdata_parser_free(parser);
+    free(buffer_ctx);
+    buffer_free(buffer);
+
+    return ctx.failures;
+}
+
 static void dump_buffer(rt_buffer_t *buffer, const char *path) {
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd == -1)
@@ -406,6 +482,10 @@ int main(int argc, char *argv[]) {
         buffer_free(buffer);
         total_failures += failures;
     }
+
+    printf("Vectors stored as integers\n");
+    total_failures += read_integer_vector(integer_dates, sizeof(integer_dates), RDATA_TYPE_DATE, 19783);
+    total_failures += read_integer_vector(integer_timestamps, sizeof(integer_timestamps), RDATA_TYPE_TIMESTAMP, 1709294400);
 
     return (total_failures != 0);
 }
